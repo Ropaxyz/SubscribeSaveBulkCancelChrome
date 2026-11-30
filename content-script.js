@@ -9,7 +9,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '26.0.1';
+  const VERSION = '26.1.0';
   const WORKER_NAME_PREFIX = 'BC_';
 
   // Success URL patterns Amazon redirects to after a successful cancel.
@@ -91,6 +91,9 @@
           cardSelectors.map((sel) => `${sel}.bc-${state}`).join(', ') + ` { ${rules} }`
       )
       .join('\n    ');
+  // `.a.bc-x::after, .b.bc-x::after, ...` for any suffix, same reason.
+  const cardRule = (suffix, rules) =>
+    cardSelectors.map((sel) => `${sel}${suffix}`).join(', ') + ` { ${rules} }`;
   const SELECTOR_LOAD_MORE =
     '.subscription-pagination-trigger, [data-action="bulk-edit-pagination-action"]';
 
@@ -109,15 +112,19 @@
 
   // Defaults (user can override via the panel)
   const DEFAULT_CONCURRENCY = 3;
-  // 25 s killed healthy cancellations whose page just took a while to render,
-  // which cost a full retry (~25 s) before the item registered as done.
-  const DEFAULT_WORKER_TIMEOUT_MS = 45000;
+  // The "Stuck after" setting: how long a worker may make no progress at all
+  // (no message from the hidden page) before it is considered stuck. A live
+  // worker reports every ~2 s, so this only bites when the page never loaded
+  // our script. It used to be a total per-item limit, where 25 s killed
+  // healthy-but-slow cancellations; as a quiet window 20 s is ample.
+  const DEFAULT_WORKER_TIMEOUT_MS = 20000;
   const DEFAULT_MAX_RETRIES = 1;
   const POLL_INTERVAL_MS = 100;
-  // How long a worker may make no progress at all before it is considered stuck.
-  const DEFAULT_QUIET_MS = 20000;
   // Absolute cap so a worker that keeps emitting progress can never hang forever.
   const MAX_WORKER_MS = 90000;
+  // An Amazon error page (no confirm form, error wording) that stays put this
+  // long is reported straight away instead of waiting out the worker cap.
+  const ERROR_PAGE_GRACE_MS = 4000;
   // Give up sooner on verification when a worker has already clicked confirm.
   const VERIFY_QUIET_MS = 12000;
   // After a confirm click, how long to wait before checking the subscription
@@ -241,6 +248,7 @@
     let firstUrl = location.href;
     let urlChangedAt = 0;
     let submittedAt = 0;
+    let errorSeenAt = 0;
     const maxAttempts = Math.ceil(60000 / POLL_INTERVAL_MS); // worker self-cap 60s
 
     const trySubmit = (btn) => {
@@ -424,10 +432,33 @@
           }
           trySubmit(confirmBtn);
         }
-      } else if (attempts % 20 === 0) {
-        // Nothing to click and nothing changed: keep the panel informed about
-        // what kind of page we are stuck on.
-        postProgress('waiting', reportedPage || describePage());
+      } else {
+        // An Amazon error page never grows a confirm form. Report it once it
+        // has stayed put for a moment, instead of heart-beating "waiting" until
+        // the 60 s self-cap (which, with a retry, cost ~2 min per bad item).
+        if (
+          !dropdown &&
+          submitsTried === 0 &&
+          !document.querySelector('form[action*="cancel" i]') &&
+          describePage() === 'error'
+        ) {
+          if (!errorSeenAt) errorSeenAt = Date.now();
+          if (Date.now() - errorSeenAt >= ERROR_PAGE_GRACE_MS) {
+            clearInterval(fastPoll);
+            clearTimeout(initialSnap);
+            postProgress('timeout', 'error');
+            sendSnapshot('error-page');
+            post({ type: 'BULK_DONE', subId: myId, status: 'error', reason: 'amazon-error-page' });
+            return;
+          }
+        } else {
+          errorSeenAt = 0;
+        }
+        if (attempts % 20 === 0) {
+          // Nothing to click and nothing changed: keep the panel informed about
+          // what kind of page we are stuck on.
+          postProgress('waiting', reportedPage || describePage());
+        }
       }
 
       // Periodic snapshot: every 1s when verbose, every 2s otherwise (forced)
@@ -512,6 +543,8 @@
       // confirmed item; can be switched off in Settings.
       verify: true,
       diagnostic: false,
+      minimised: false,
+      pos: null, // { left, top } where the user last dragged the panel
     },
     loadPrefs() || {}
   );
@@ -566,6 +599,18 @@
   };
   const reportedStages = new Set();
 
+  // Plain-language reasons for the failure lines in the log.
+  const FAIL_REASONS = {
+    'amazon-error-page': 'Amazon showed an error page',
+    'session-expired': 'Amazon wants you to sign in again',
+    'verify-still-listed': 'still listed after confirming',
+    'verify-timeout': 'no answer after confirming',
+    'master-timeout': 'cancel page never responded',
+    'worker-timeout': 'confirm button never appeared',
+    'iframe-error': 'cancel page failed to load',
+    'iframe-blocked': 'cancel page was blocked',
+  };
+
   const state = {
     running: false,
     stopRequested: false,
@@ -598,8 +643,25 @@
       display: flex; justify-content: space-between; align-items: center;
       letter-spacing: 0.2px;
     }
-    #bc_header .bc-drag-hint { font-size: 10px; opacity: 0.7; font-weight: 400; }
+    #bc_header_count { font-weight: 400; opacity: 0.8; margin-left: 4px; }
+    #bc_min {
+      background: none; border: 1px solid rgba(255,255,255,0.35); color: #fff;
+      width: 22px; height: 20px; border-radius: 4px; cursor: pointer;
+      font-size: 14px; line-height: 1; padding: 0;
+    }
+    #bc_min:hover { background: rgba(255,255,255,0.15); }
+    #bc_min:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+    #bulkCancelUI.bc-min #bc_body { display: none; }
     #bc_body { padding: 12px; }
+    #bc_empty {
+      font-size: 12px; color: #555; background: #fffbea; border: 1px solid #f3e2a4;
+      border-radius: 6px; padding: 8px; margin-bottom: 8px; line-height: 1.4;
+    }
+    #bc_empty a { color: #1565c0; display: block; margin-top: 2px; }
+    /* Nothing to act on (e.g. a single delivery's page): show only the hint. */
+    #bulkCancelUI.bc-nothing #bc_body > :not(#bc_empty) { display: none !important; }
+    #bulkCancelUI.bc-nothing #bc_empty { margin-bottom: 0; }
+    .bc-btn-primary.bc-armed { background: #8f1219; box-shadow: 0 0 0 3px rgba(208,30,40,0.3); }
     .bc-btn {
       width: 100%; padding: 8px 10px; margin-bottom: 8px; cursor: pointer;
       border-radius: 6px; border: 1px solid #D5D9D9; background: #F0F2F2;
@@ -640,7 +702,7 @@
     #bc_settings_body { display: none; margin-top: 6px; }
     #bc_settings.bc-open #bc_settings_body { display: block; }
     .bc-row { display: flex; align-items: center; gap: 8px; font-size: 11px; margin: 6px 0; }
-    .bc-row label { flex: 1; color: #555; }
+    .bc-row label { flex: 0 0 64px; color: #555; white-space: nowrap; }
     .bc-row input[type="range"] { flex: 2; accent-color: #D01E28; }
     .bc-row .bc-val { width: 36px; text-align: right; font-variant-numeric: tabular-nums; color: #232F3E; font-weight: 700; }
 
@@ -722,14 +784,37 @@
      * which makes the bare first selector match every tile - greying out and
      * disabling the whole page on load. Hence the per-selector mapping below.
      */
-    ${CARD_STATES({ selected: 'box-shadow: 0 0 0 3px #D01E28 inset !important; background-color: #fff8f8 !important;' })}
-    ${CARD_STATES({ processing: 'opacity: 0.6;' })}
-    ${CARD_STATES({ success: 'opacity: 0.45;' })}
-    ${CARD_STATES({ error: 'box-shadow: 0 0 0 3px #c62828 inset !important;' })}
-    /* New hub grid: keep the checkbox above Amazon's own hover affordances. */
+    /*
+     * Card states are drawn as an overlay (::after) ON TOP of the card, not as
+     * a border/shadow on it. The element Amazon marks as the tile is a square,
+     * borderless wrapper; the rounded box people see is a child with its own
+     * border, radius and overflow:hidden, and the grey image area covered an
+     * inset shadow - so the old highlight was half-hidden and had square
+     * corners. --bc-radius is copied from the visible box in scanCards().
+     * A ::before badge names the state; it and the checkbox stay at full
+     * opacity because only the card's real children are faded.
+     */
+    ${cardRule('::after', `content: ''; position: absolute; inset: 0; z-index: 40;
+      pointer-events: none; border-radius: var(--bc-radius, 8px);
+      border: 3px solid transparent; transition: border-color 0.15s, background-color 0.15s;`)}
+    ${cardRule('.bc-selected::after', 'border-color: #D01E28; background-color: rgba(208,30,40,0.07);')}
+    ${cardRule('.bc-processing::after', 'border: 3px dashed #D01E28; background-color: rgba(255,255,255,0.35);')}
+    ${cardRule('.bc-error::after', 'border-color: #c62828; background-color: rgba(198,40,40,0.06);')}
+    ${cardRule('.bc-success::after', 'border: 1px solid #2e7d32;')}
+    ${cardRule('.bc-processing > :not(.bulk-cancel-checkbox-wrapper)', 'opacity: 0.6;')}
+    ${cardRule('.bc-success > :not(.bulk-cancel-checkbox-wrapper)', 'opacity: 0.45;')}
+    ${cardRule(':is(.bc-processing, .bc-success, .bc-error)::before', `position: absolute;
+      top: 12px; right: 10px; z-index: 45; pointer-events: none; padding: 2px 7px;
+      border-radius: 10px; font: 700 11px/16px Arial, sans-serif; color: #fff;`)}
+    ${cardRule('.bc-processing::before', "content: 'Cancelling...'; background: #D01E28;")}
+    ${cardRule('.bc-success::before', "content: 'Cancelled'; background: #2e7d32;")}
+    ${cardRule('.bc-error::before', "content: 'Not cancelled'; background: #c62828;")}
+    /* New hub grid: keep the checkbox above Amazon's own hover affordances.
+       Descendant rules need the same per-selector expansion: a bare
+       "LIST:hover .bc-checkmark" styles every tile itself (red border). */
     ${SELECTOR_CARD} { isolation: isolate; }
-    ${SELECTOR_CARD} .bulk-cancel-checkbox-wrapper { z-index: 50; }
-    ${SELECTOR_CARD}:hover .bc-checkmark { border-color: #D01E28; box-shadow: 0 2px 8px rgba(0,0,0,0.28); }
+    ${cardSelectors.map((s) => `${s} > .bulk-cancel-checkbox-wrapper`).join(', ')} { z-index: 50; }
+    ${cardSelectors.map((s) => `${s}:hover .bc-checkmark`).join(', ')} { border-color: #D01E28; box-shadow: 0 2px 8px rgba(0,0,0,0.28); }
     /* A card restored from the "already cancelled" cache is inert until the
        user clicks its checkbox, which is what re-arms it. */
     ${CARD_STATES({ success: 'cursor: pointer;' })}
@@ -752,13 +837,17 @@
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'Amazon Bulk Cancel panel');
     panel.innerHTML = `
-      <div id="bc_header">
-        <span>Bulk Cancel</span>
-        <span class="bc-drag-hint">drag</span>
+      <div id="bc_header" title="Drag to move">
+        <span>Bulk Cancel <span id="bc_header_count"></span></span>
+        <button id="bc_min" type="button" aria-label="Minimise panel" aria-expanded="true" title="Minimise">-</button>
       </div>
       <div id="bc_body">
-        <button id="bc_load" class="bc-btn" type="button" aria-label="Load all subscription items">Load all items</button>
-        <button id="bc_queue_all" class="bc-btn bc-btn-link" type="button" aria-label="Queue every subscription on this page, including ones not loaded yet">+ Queue all (incl. not loaded)</button>
+        <div id="bc_empty" style="display:none;">
+          No subscriptions on this page.
+          <a id="bc_empty_link" href="/auto-deliveries">Open your subscriptions</a>
+        </div>
+        <button id="bc_load" class="bc-btn" type="button" aria-label="Load all subscription items" style="display:none;">Load all items</button>
+        <button id="bc_queue_all" class="bc-btn bc-btn-link" type="button" aria-label="Queue every subscription on this page, including ones not loaded yet" style="display:none;">+ Queue all (incl. not loaded)</button>
         <div class="bc-btn-group">
           <button id="bc_all" class="bc-btn" type="button">Select all</button>
           <button id="bc_none" class="bc-btn" type="button">Clear</button>
@@ -815,6 +904,7 @@
 
         <button id="bc_run" class="bc-btn bc-btn-primary" type="button">Cancel selected</button>
         <button id="bc_stop" class="bc-btn bc-btn-stop" type="button" style="display:none;">Stop</button>
+        <button id="bc_refresh" class="bc-btn bc-btn-link" type="button" style="display:none;">Refresh page</button>
         <div id="bc_status_box" role="log" aria-live="polite">Ready.</div>
       </div>
     `;
@@ -825,8 +915,25 @@
     document.getElementById('bc_queue_all').onclick = queueAllSubscriptions;
     document.getElementById('bc_all').onclick = () => setAll(true);
     document.getElementById('bc_none').onclick = () => setAll(false);
-    document.getElementById('bc_run').onclick = startParallelBatch;
-    document.getElementById('bc_stop').onclick = requestStop;
+    document.getElementById('bc_run').onclick = onRunClick;
+    document.getElementById('bc_stop').onclick = () => requestStop();
+    document.getElementById('bc_refresh').onclick = hardRefresh;
+    document.getElementById('bc_empty_link').href = `${window.location.origin}/auto-deliveries`;
+
+    const minBtn = document.getElementById('bc_min');
+    const applyMinimised = () => {
+      panel.classList.toggle('bc-min', !!prefs.minimised);
+      minBtn.textContent = prefs.minimised ? '+' : '-';
+      minBtn.setAttribute('aria-expanded', prefs.minimised ? 'false' : 'true');
+      minBtn.setAttribute('aria-label', prefs.minimised ? 'Expand panel' : 'Minimise panel');
+      minBtn.title = prefs.minimised ? 'Expand' : 'Minimise';
+    };
+    minBtn.addEventListener('click', () => {
+      prefs.minimised = !prefs.minimised;
+      savePrefs(prefs);
+      applyMinimised();
+    });
+    applyMinimised();
 
     // Collapsible settings
     const settings = document.getElementById('bc_settings');
@@ -886,7 +993,28 @@
     let initialLeft;
     let initialTop;
 
+    // Keeps at least the header on screen, so the panel can't be lost.
+    const clamp = (left, top) => [
+      Math.min(Math.max(0, left), Math.max(0, window.innerWidth - 80)),
+      Math.min(Math.max(0, top), Math.max(0, window.innerHeight - 40)),
+    ];
+    const place = (left, top) => {
+      const [l, t] = clamp(left, top);
+      panel.style.right = 'auto';
+      panel.style.left = `${l}px`;
+      panel.style.top = `${t}px`;
+    };
+    // Put the panel back where the user last left it.
+    if (prefs.pos && Number.isFinite(prefs.pos.left) && Number.isFinite(prefs.pos.top)) {
+      place(prefs.pos.left, prefs.pos.top);
+    }
+    window.addEventListener('resize', () => {
+      if (panel.style.left) place(parseFloat(panel.style.left), parseFloat(panel.style.top));
+    });
+
     header.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('#bc_min')) return;
+      e.preventDefault(); // no text selection while dragging
       isDragging = true;
       startX = e.clientX;
       startY = e.clientY;
@@ -901,13 +1029,15 @@
 
     document.addEventListener('mousemove', (e) => {
       if (!isDragging) return;
-      panel.style.left = `${initialLeft + (e.clientX - startX)}px`;
-      panel.style.top = `${initialTop + (e.clientY - startY)}px`;
+      place(initialLeft + (e.clientX - startX), initialTop + (e.clientY - startY));
     });
 
     document.addEventListener('mouseup', () => {
+      if (!isDragging) return;
       isDragging = false;
       header.style.cursor = 'move';
+      prefs.pos = { left: parseFloat(panel.style.left), top: parseFloat(panel.style.top) };
+      savePrefs(prefs);
     });
   }
 
@@ -931,6 +1061,7 @@
     const bar = document.getElementById('bc_progress_bar');
     const stats = document.getElementById('bc_stats');
     if (!countEl || !labelEl) return;
+    const headerCount = document.getElementById('bc_header_count');
 
     if (state.running) {
       stats.style.display = 'grid';
@@ -944,6 +1075,7 @@
       const pct = Math.min(100, Math.round((finished / total) * 100));
 
       countEl.textContent = `${finished} / ${state.totalBatchSize}`;
+      if (headerCount) headerCount.textContent = `- ${finished}/${state.totalBatchSize}`;
       if (bar) bar.style.width = pct + '%';
       const wrapEl = document.getElementById('bc_progress_wrap');
       if (wrapEl) wrapEl.setAttribute('aria-valuenow', String(pct));
@@ -965,6 +1097,11 @@
       if (marked > 0) label.push(`${marked} marked cancelled`);
       labelEl.textContent = label.length ? `Selected (${label.join(', ')}):` : 'Selected:';
       countEl.textContent = String(visible + hiddenQueued);
+      if (headerCount) {
+        headerCount.textContent = visible + hiddenQueued > 0 ? `- ${visible + hiddenQueued} selected` : '';
+      }
+      // Changing the selection invalidates a pending "click again" confirm.
+      if (typeof disarmRun === 'function') disarmRun();
       if (bar) bar.style.width = '0%';
       const nowEl = document.getElementById('bc_now');
       if (nowEl) {
@@ -998,7 +1135,7 @@
     }
     const shown = entries.slice(0, 2).map((id) => {
       const stage = state.current.get(id);
-      return stage ? `${shortId(id)}: ${stage}` : `${shortId(id)}: working...`;
+      return `${itemName(id, 24)}: ${stage || 'working...'}`;
     });
     const more = entries.length > 2 ? ` +${entries.length - 2} more` : '';
     el.textContent = `[wait] ${shown.join(' - ')}${more}`;
@@ -1007,6 +1144,22 @@
   function shortId(id) {
     const s = String(id || '');
     return s.length > 14 ? `${s.slice(0, 8)}...${s.slice(-4)}` : s;
+  }
+
+  // Product name for a subscription id, for the log and the live line. Ids
+  // are meaningless to people; ids queued from beyond the loaded tiles have no
+  // name yet, so those fall back to the short id.
+  const itemNames = new Map(); // subId -> product title
+  function itemName(id, max = 34) {
+    const name = itemNames.get(id);
+    if (!name) return shortId(id);
+    return name.length > max ? `${name.slice(0, max - 3).trimEnd()}...` : name;
+  }
+
+  // Step-by-step detail only matters when debugging; the live line under the
+  // progress bar already shows each item's current step.
+  function dlog(...args) {
+    if (prefs.diagnostic) log(...args);
   }
 
   function setCurrent(subId, stage) {
@@ -1061,6 +1214,20 @@
 
   async function loadAllItems() {
     if (state.running) return;
+    const btn = document.getElementById('bc_load');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = 'Loading...';
+    try {
+      await loadAllItemsInner();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Load all items';
+      refreshToolbar();
+    }
+  }
+
+  async function loadAllItemsInner() {
     log('Loading items...');
 
     // On the hub layout the pagination link is initially hidden behind an
@@ -1173,11 +1340,17 @@
       const img = card.querySelector('img[alt]');
       text = img ? (img.getAttribute('alt') || '').trim() : '';
     }
+    if (!text) {
+      // Delivery-page tiles: the name came from the subscription list.
+      const id = card.getAttribute && card.getAttribute('data-subscription-id');
+      text = (id && itemNames.get(id)) || '';
+    }
     return text.replace(/\s+/g, ' ').slice(0, 60) || 'subscription';
   }
 
   function buildCheckbox(card, subId, checked) {
     const title = cardTitle(card);
+    if (title !== 'subscription') itemNames.set(subId, title);
 
     // The wrapper is what the user actually sees/click; the hidden input stays
     // only as the carrier of the subscription id and for querySelectors.
@@ -1254,6 +1427,174 @@
     return cb;
   }
 
+  // --- Single-delivery pages ---------------------------------------------------
+  // A delivery's own page (/auto-deliveries/?shipId=...&deliveryDate=...) lists
+  // the products in that delivery, but its tiles carry no subscription id, ASIN
+  // or edit link - only the product name, "N units every X" and a Skip button.
+  // So we read the subscription list (the same page "Verify" reads), match
+  // each tile to a subscription by name, then delivery address, then quantity
+  // and frequency, and stamp the id on the tile as data-subscription-id. From
+  // there it is an ordinary card ([data-subscription-id] is a SELECTOR_CARD).
+  // Anything that stays ambiguous is left unselectable rather than guessed:
+  // a wrong guess would cancel a different subscription.
+  const SELECTOR_DELIVERY_TILE = '[data-testid$="subscription-tile"]';
+  const normTitle = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+  // "4 units every 1 month" -> "4|1|mon"; also catches "alle" (DE) etc.
+  const qtyKey = (text) => {
+    const m = String(text || '').match(
+      /(\d+)[^\d\n]{1,24}?(?:every|alle|tous|toutes|cada|ogni)\s+(\d+)\s*([^\d\s]+)/i
+    );
+    return m ? `${m[1]}|${m[2]}|${m[3].toLowerCase().slice(0, 3)}` : '';
+  };
+
+  let hubIndexPromise = null;
+  function loadHubIndex() {
+    if (!hubIndexPromise) {
+      hubIndexPromise = (async () => {
+        const res = await fetch(`${window.location.origin}/auto-deliveries`, {
+          credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+        const out = [];
+        const seen = new Set();
+        doc.querySelectorAll(SELECTOR_CARD).forEach((card) => {
+          const subId = extractSubId(card);
+          if (!subId || seen.has(subId)) return;
+          seen.add(subId);
+          const titleEl = card.querySelector(SELECTOR_CARD_TITLE);
+          const img = card.querySelector('img[alt]');
+          const title = ((titleEl && titleEl.textContent) || (img && img.getAttribute('alt')) || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const editUrl = card.getAttribute('data-edit-url') || '';
+          const ship = (editUrl.match(/[?&]shipId=([^&]+)/) || [])[1] || '';
+          out.push({ subId, title, norm: normTitle(title), qty: qtyKey(card.textContent), ship });
+        });
+        return out;
+      })();
+    }
+    return hubIndexPromise;
+  }
+
+  let deliveryLinking = false;
+  let deliveryLinkFailed = false;
+  async function linkDeliveryTiles() {
+    if (deliveryLinking || deliveryLinkFailed) return;
+    // Only tiles with no id of their own anywhere around them: a hub tile that
+    // happens to carry a matching data-testid must never be re-labelled.
+    const tiles = [...document.querySelectorAll(SELECTOR_DELIVERY_TILE)].filter(
+      (t) =>
+        !t.hasAttribute('data-bc-linked') &&
+        !t.closest(SELECTOR_CARD) &&
+        !t.querySelector(SELECTOR_CARD) &&
+        !extractSubId(t)
+    );
+    if (tiles.length === 0) return;
+    deliveryLinking = true;
+    try {
+      let index;
+      try {
+        index = await loadHubIndex();
+      } catch (e) {
+        deliveryLinkFailed = true;
+        log(
+          `Could not read your subscription list (${e.message}), so the products on this page cannot be selected.`,
+          '#c62828'
+        );
+        return;
+      }
+      let ship = null;
+      try {
+        ship = new URL(window.location.href).searchParams.get('shipId');
+      } catch (_e) {}
+      const used = new Set(
+        [...document.querySelectorAll('[data-subscription-id]')].map((e) =>
+          e.getAttribute('data-subscription-id')
+        )
+      );
+      let matched = 0;
+      const missed = [];
+      tiles.forEach((tile) => {
+        tile.setAttribute('data-bc-linked', '1');
+        const text = tile.innerText || tile.textContent || '';
+        const title = text.split('\n').map((s) => s.trim()).find(Boolean) || '';
+        const norm = normTitle(title);
+        const qty = qtyKey(text);
+        if (norm.length < 4) {
+          missed.push(title || 'unnamed product');
+          return;
+        }
+        const sameName = (e) =>
+          e.norm === norm ||
+          (Math.min(e.norm.length, norm.length) >= 20 &&
+            (e.norm.startsWith(norm) || norm.startsWith(e.norm)));
+        let pool = index.filter((e) => e.norm && !used.has(e.subId) && sameName(e));
+        if (ship && pool.length > 1) {
+          const sameShip = pool.filter((e) => e.ship === ship);
+          if (sameShip.length) pool = sameShip;
+        }
+        if (pool.length > 1 && qty) {
+          const sameQty = pool.filter((e) => e.qty === qty);
+          if (sameQty.length) pool = sameQty;
+        }
+        // Several candidates that still differ (e.g. by quantity) cannot be
+        // told apart: skip. Truly identical ones are interchangeable.
+        const ambiguous = pool.length > 1 && new Set(pool.map((e) => `${e.ship}|${e.qty}`)).size > 1;
+        if (pool.length === 0 || ambiguous) {
+          missed.push(title);
+          return;
+        }
+        const hit = pool[0];
+        used.add(hit.subId);
+        itemNames.set(hit.subId, hit.title || title);
+        tile.setAttribute('data-subscription-id', hit.subId);
+        matched++;
+      });
+      if (matched > 0) {
+        log(`Matched ${matched} of ${tiles.length} product(s) on this delivery to your subscriptions.`, '#1565c0');
+      }
+      if (missed.length > 0) {
+        log(
+          `Could not match ${missed.length} product(s), so they cannot be selected here: ${missed
+            .slice(0, 4)
+            .map((t) => (t.length > 40 ? `${t.slice(0, 37)}...` : t))
+            .join('; ')}${missed.length > 4 ? '; ...' : ''}`,
+          '#777'
+        );
+      }
+      if (matched > 0) scanCards();
+    } finally {
+      deliveryLinking = false;
+      refreshToolbar();
+    }
+  }
+
+  // The state overlay sits on the card wrapper, but the rounded box people see
+  // is usually a child that fills it. Copy that child's corner radius so the
+  // highlight follows the visible outline.
+  function matchVisibleRadius(card) {
+    try {
+      const cr = card.getBoundingClientRect();
+      const near = (a, b) => Math.abs(a - b) <= 3;
+      const candidates = [card, ...card.querySelectorAll(':scope > *, :scope > * > *')];
+      for (const el of candidates) {
+        if (el.classList.contains('bulk-cancel-checkbox-wrapper')) continue;
+        const radius = parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0;
+        if (radius <= 0) continue;
+        const r = el.getBoundingClientRect();
+        if (near(r.left, cr.left) && near(r.top, cr.top) && near(r.width, cr.width)) {
+          card.style.setProperty('--bc-radius', `${radius}px`);
+          return;
+        }
+      }
+    } catch (_e) {}
+  }
+
   function scanCards() {
     const cards = document.querySelectorAll(SELECTOR_CARD);
     let added = 0;
@@ -1266,6 +1607,7 @@
       const checked = state.queued.has(subId);
       const wrap = buildCheckbox(card, subId, checked);
       card.insertBefore(wrap, card.firstChild);
+      matchVisibleRadius(card);
       if (cancelledEarlier) {
         // Marked but still selectable: clicking the checkbox re-arms it.
         card.classList.add('bc-success');
@@ -1276,7 +1618,52 @@
       if (checked) card.classList.add('bc-selected');
       added++;
     });
-    if (added > 0) log(`Found ${added} items.`);
+    if (added > 0) {
+      log(`Found ${added} subscription(s).`);
+      updateProgress();
+    }
+    if (!deliveryLinking && document.querySelector(`${SELECTOR_DELIVERY_TILE}:not([data-bc-linked])`)) {
+      linkDeliveryTiles();
+    }
+    refreshToolbar();
+  }
+
+  // Shows "Load all" / "Queue N not loaded" only when they can do something,
+  // and explains an empty page (e.g. a single delivery's page, which the
+  // extension also runs on but which lists no subscriptions). Debounced
+  // because it runs from the MutationObserver.
+  const PAGE_STARTED_AT = Date.now();
+  let toolbarTimer = null;
+  function refreshToolbar() {
+    clearTimeout(toolbarTimer);
+    toolbarTimer = setTimeout(() => {
+      const loadBtn = document.getElementById('bc_load');
+      const queueBtn = document.getElementById('bc_queue_all');
+      const empty = document.getElementById('bc_empty');
+      if (!loadBtn || !queueBtn || !empty) return;
+
+      const rendered = new Set(
+        [...document.querySelectorAll('.bulk-cancel-checkbox')].map((cb) => cb.dataset.subId)
+      );
+      const hidden = [...collectPageSubscriptionIds()].filter(
+        (id) => !rendered.has(id) && !state.completed.has(id) && !state.queued.has(id)
+      ).length;
+      const hasLoadMore = !!document.querySelector(SELECTOR_LOAD_MORE);
+
+      loadBtn.style.display = hasLoadMore || hidden > 0 ? '' : 'none';
+      queueBtn.style.display = hidden > 0 ? '' : 'none';
+      queueBtn.textContent = `+ Queue ${hidden} not loaded yet`;
+
+      // Tiles can arrive late on the hub page, so give it a moment first.
+      const nothing = rendered.size === 0 && hidden === 0 && state.queued.size === 0;
+      if (nothing && (deliveryLinking || Date.now() - PAGE_STARTED_AT < 3000)) {
+        refreshToolbar();
+        return;
+      }
+      empty.style.display = nothing ? '' : 'none';
+      const panel = document.getElementById('bulkCancelUI');
+      if (panel) panel.classList.toggle('bc-nothing', nothing && !state.running);
+    }, 400);
   }
 
   // Queue subscriptions that are on the page but whose tiles have not been
@@ -1327,6 +1714,45 @@
   }
 
   // --- Run engine ------------------------------------------------------------
+  // Ticked tiles plus queued (not rendered) ids, minus anything already done.
+  function getSelectedIds() {
+    const tickedIds = Array.from(document.querySelectorAll('.bulk-cancel-checkbox:checked'))
+      .map((cb) => cb.dataset.subId)
+      .filter(Boolean);
+    return [...new Set([...tickedIds, ...state.queued])].filter((id) => !state.completed.has(id));
+  }
+
+  // Cancelling cannot be undone from here, so the button asks once more
+  // ("Confirm: cancel 12?") and only a second click within a few seconds runs.
+  let armTimer = null;
+  function disarmRun() {
+    clearTimeout(armTimer);
+    armTimer = null;
+    const btn = document.getElementById('bc_run');
+    if (btn && btn.classList.contains('bc-armed')) {
+      btn.classList.remove('bc-armed');
+      btn.textContent = btn.dataset.idleText || 'Cancel selected';
+    }
+  }
+  function onRunClick() {
+    if (state.running) return;
+    const btn = document.getElementById('bc_run');
+    if (btn.classList.contains('bc-armed')) {
+      disarmRun();
+      startParallelBatch();
+      return;
+    }
+    const n = getSelectedIds().length;
+    if (n === 0) {
+      log('No items selected.', 'orange');
+      return;
+    }
+    btn.dataset.idleText = btn.textContent;
+    btn.classList.add('bc-armed');
+    btn.textContent = `Click again to cancel ${n} subscription${n === 1 ? '' : 's'}`;
+    armTimer = setTimeout(disarmRun, 4000);
+  }
+
   async function startParallelBatch() {
     if (state.running) return;
     state.runToken++;
@@ -1347,12 +1773,7 @@
     }
     window.removeEventListener('message', handleMessage);
 
-    const tickedIds = Array.from(document.querySelectorAll('.bulk-cancel-checkbox:checked'))
-      .map((cb) => cb.dataset.subId)
-      .filter(Boolean);
-    const selectedIds = [...new Set([...tickedIds, ...state.queued])].filter(
-      (id) => !state.completed.has(id)
-    );
+    const selectedIds = getSelectedIds();
 
     if (selectedIds.length === 0) {
       log('No items selected.', 'orange');
@@ -1378,17 +1799,22 @@
     const stopBtn = document.getElementById('bc_stop');
     runBtn.textContent = 'Processing...';
     runBtn.style.opacity = '0.7';
+    runBtn.style.background = '';
     stopBtn.style.display = 'block';
     stopBtn.disabled = false;
+    document.getElementById('bc_refresh').style.display = 'none';
+    // Items from a previous run's failures start clean.
+    document.querySelectorAll('.bc-error').forEach((c) => c.classList.remove('bc-error'));
 
     log(
-      `Starting batch of ${state.totalBatchSize} (parallel: ${prefs.concurrency}, timeout: ${Math.round(
-        prefs.timeoutMs / 1000
-      )}s, retries: ${prefs.retries})`,
+      `Cancelling ${state.totalBatchSize} subscription(s), ${prefs.concurrency} at a time...`,
       '#1565c0',
       true
     );
-    log('Opening hidden cancel pages... watch the progress line below.', '#777');
+    dlog(
+      `settings: stuck after ${Math.round(prefs.timeoutMs / 1000)}s, retries ${prefs.retries}, verify ${prefs.verify}`,
+      '#777'
+    );
 
     window.addEventListener('message', handleMessage);
     pump();
@@ -1397,7 +1823,7 @@
     const safetyMs = Math.min(
       30 * 60 * 1000,
       Math.ceil(state.totalBatchSize / Math.max(1, prefs.concurrency)) *
-        (prefs.timeoutMs * (prefs.retries + 1)) +
+        (Math.max(MAX_WORKER_MS, prefs.timeoutMs + 30000) * (prefs.retries + 1)) +
         SAFETY_MARGIN_MS
     );
     const myToken = state.runToken;
@@ -1453,7 +1879,7 @@
     // absolute cap), so a stopped page cannot livelock the batch.
     const pendingVerify =
       prefs.verify && entry.submitted && !entry.verifiedThisAttempt;
-    const quietMs = entry.submitted ? VERIFY_QUIET_MS : DEFAULT_QUIET_MS;
+    const quietMs = entry.submitted ? VERIFY_QUIET_MS : prefs.timeoutMs;
     const elapsed = Date.now() - entry.startedAt;
     const remainingCap = Math.max(4000, entry.maxMs - elapsed);
     let wait = Math.min(quietMs, remainingCap);
@@ -1471,7 +1897,7 @@
         return;
       }
       const stage = state.current.get(subId);
-      log(`[stuck] ${subId} stuck${stage ? ` while ${stage}` : ''}`, '#c62828');
+      log(`[stuck] ${itemName(subId)}: no response${stage ? ` while ${stage}` : ''}`, '#c62828');
       finalize(subId, 'timeout', { reason: fresh.submitted ? 'verify-timeout' : 'master-timeout' });
     }, wait);
   }
@@ -1505,19 +1931,21 @@
     let lastLoadHref = '';
     let triedFallback = false;
     const cancelUrls = buildCancelUrlCandidates(subId);
+    // Returns true when it switched the frame to another cancel URL.
     const tryNextCancelUrl = () => {
-      if (triedFallback || state.stopRequested) return;
+      if (triedFallback || state.stopRequested) return false;
       const idx = Number(iframe.dataset.bcUrlIndex || '0') + 1;
-      if (idx >= cancelUrls.length) return;
+      if (idx >= cancelUrls.length) return false;
       triedFallback = true;
       iframe.dataset.bcUrlIndex = String(idx);
-      log(`[retry] ${subId}: trying an alternate cancel URL`, '#ef6c00');
+      log(`[retry] ${itemName(subId)}: trying an alternate cancel page`, '#ef6c00');
       loadCount = 0;
       iframe.src = cancelUrls[idx];
+      return true;
     };
     iframe.addEventListener('error', () => {
       loadFailed = true;
-      log(`[warn] ${subId}: iframe failed to load`, '#c62828');
+      log(`[warn] ${itemName(subId)}: cancel page failed to load`, '#c62828');
       finalize(subId, 'error', { reason: 'iframe-error' });
     });
 
@@ -1529,7 +1957,7 @@
       } catch (_e) {
         if (!loadFailed) {
           loadFailed = true;
-          log(`[warn] ${subId}: iframe blocked (cross-origin)`, '#c62828');
+          log(`[warn] ${itemName(subId)}: cancel page blocked (cross-origin)`, '#c62828');
           finalize(subId, 'error', { reason: 'iframe-blocked' });
         }
         return;
@@ -1545,7 +1973,7 @@
       if (isAuthWall && currentHref !== lastLoadHref) {
         // Every other cancel URL will hit the same wall: stop and say so.
         lastLoadHref = currentHref;
-        log(`[warn] ${subId}: Amazon asked for a sign-in - session looks expired`, '#c62828');
+        log(`[warn] ${itemName(subId)}: Amazon asked for a sign-in - session looks expired`, '#c62828');
         finalize(subId, 'error', { reason: 'session-expired' });
         return;
       }
@@ -1562,7 +1990,7 @@
       // Our content script doesn't run on /fmc/*, so the worker can't post
       // BULK_DONE - but the master is same-origin and can read the URL here.
       if (SUCCESS_URL_PATTERNS.some((re) => re.test(currentHref))) {
-        log(`[ok] ${subId} success (redirect)`, '#2e7d32');
+        dlog(`[ok] ${subId} success (redirect)`, '#2e7d32');
         finalize(subId, 'success', { reason: 'master-redirect' });
         return;
       }
@@ -1589,7 +2017,7 @@
             stillHref = iframe.contentWindow.location.href;
           } catch (_e) {}
           if (stillHref && !/cancelSubscription/i.test(stillHref)) {
-            log(`[ok] ${subId} success (off-form)`, '#2e7d32');
+            dlog(`[ok] ${subId} success (off-form)`, '#2e7d32');
             finalize(subId, 'success', { reason: 'master-off-form' });
           }
         }, 1500);
@@ -1614,15 +2042,16 @@
       stage: 'starting',
       since: Date.now(),
       startedAt: Date.now(),
-      maxMs: prefs.timeoutMs + 15000,
+      maxMs: Math.max(MAX_WORKER_MS, prefs.timeoutMs + 30000),
       submitted: false,
       submittedAt: 0,
       verifyTried: false,
       verifiedThisAttempt: false,
+      tryNextCancelUrl,
     });
     armWatchdog(subId);
     setCurrent(subId, STAGE_LABELS.starting);
-    log(item.attempts === 0 ? `> ${subId} starting` : `> ${subId} retry ${item.attempts}`);
+    dlog(item.attempts === 0 ? `> ${subId} starting` : `> ${subId} retry ${item.attempts}`);
     updateProgress();
 
     // Belt and braces for the laggy case: once the worker has clicked confirm,
@@ -1644,7 +2073,7 @@
       }
       if (SUCCESS_URL_PATTERNS.some((re) => re.test(href))) {
         clearInterval(confirmWatch);
-        log(`[ok] ${subId} success (redirect, fast)`, '#2e7d32');
+        dlog(`[ok] ${subId} success (redirect, fast)`, '#2e7d32');
         finalize(subId, 'success', { reason: 'master-redirect-fast' });
         return;
       }
@@ -1654,7 +2083,7 @@
         Date.now() - entry.submittedAt > 1500
       ) {
         clearInterval(confirmWatch);
-        log(`[ok] ${subId} success (left the form after confirming)`, '#2e7d32');
+        dlog(`[ok] ${subId} success (left the form after confirming)`, '#2e7d32');
         finalize(subId, 'success', { reason: 'master-off-form-fast' });
       }
     }, 300);
@@ -1668,17 +2097,17 @@
     const entry = state.inFlight.get(subId);
     if (!entry || entry.verifiedThisAttempt) return;
     entry.verifiedThisAttempt = true;
-    log(`[i] ${subId} checking the subscription list...`, '#777');
+    dlog(`[i] ${subId} checking the subscription list...`, '#777');
     const stillPresent = await fetchSubscriptionStillPresent(subId, entry.verifyAbort?.signal);
     const current = state.inFlight.get(subId);
     if (!current) return; // finished or stopped while we were fetching
     if (stillPresent === false) {
-      log(`[ok] ${subId} gone from the subscription list`, '#2e7d32');
+      dlog(`[ok] ${subId} gone from the subscription list`, '#2e7d32');
       finalize(subId, 'success', { reason: 'verified-absent' });
     } else if (stillPresent === true) {
       // The cancellation did not take. Fail now instead of waiting out the
       // timeout - the subscription list is authoritative.
-      log(`[FAIL] ${subId} still listed after confirming`, '#c62828');
+      log(`[FAIL] ${itemName(subId)}: still listed after confirming`, '#c62828');
       finalize(subId, 'timeout', { reason: 'verify-still-listed' });
     } else if (prefs.diagnostic) {
       log(`-> ${subId} verification inconclusive`, '#777');
@@ -1724,7 +2153,7 @@
           if (mark) mark.setAttribute('aria-checked', 'false');
         }
       }
-      log(`[ok] ${subId} done`, '#2e7d32');
+      log(`[ok] ${itemName(subId)} - cancelled`, '#2e7d32');
     } else {
       const nextAttempts = entry.attempts + 1;
       const stage = entry.stage ? ` - was ${STAGE_LABELS[entry.stage] || entry.stage}` : '';
@@ -1733,13 +2162,20 @@
       // would only repeat the same confirm click, so report it straight away.
       const retryWorthwhile = info.reason !== 'verify-still-listed';
       if (retryWorthwhile && nextAttempts <= prefs.retries && !state.stopRequested) {
-        log(`retry ${subId} retrying (${nextAttempts}/${prefs.retries})${stage}`, '#ef6c00');
+        log(
+          `[retry] ${itemName(subId)} (${nextAttempts}/${prefs.retries}): ${
+            FAIL_REASONS[info.reason] || 'no confirmation yet'
+          }`,
+          '#ef6c00'
+        );
         state.pending.push({ subId, attempts: nextAttempts });
       } else {
         state.failed.add(subId);
         if (card) card.classList.add('bc-error');
         log(
-          `[FAIL] ${subId} failed${info.reason ? ' (' + info.reason + ')' : ''}${stage}${pageKind}`,
+          `[FAIL] ${itemName(subId)}: ${FAIL_REASONS[info.reason] || 'not cancelled'}${
+            prefs.diagnostic ? ` (${info.reason || '?'}${stage}${pageKind})` : ''
+          }`,
           '#c62828'
         );
       }
@@ -1781,11 +2217,11 @@
         const label = STAGE_LABELS[data.stage] || data.stage;
         const detail = data.note && data.note !== label ? ` (${data.note})` : '';
         if (data.stage === 'submitting') {
-          log(`[click] ${data.subId} ${label}${detail}`, '#1565c0');
+          dlog(`[click] ${data.subId} ${label}${detail}`, '#1565c0');
         } else if (data.stage === 'waiting' || data.stage === 'timeout') {
-          log(`[wait] ${data.subId} ${label}${detail}`, '#ef6c00');
+          dlog(`[wait] ${data.subId} ${label}${detail}`, '#ef6c00');
         } else {
-          log(`-> ${data.subId} ${label}${detail}`, '#777');
+          dlog(`-> ${data.subId} ${label}${detail}`, '#777');
         }
       }
       setCurrent(data.subId, STAGE_LABELS[data.stage] || data.stage);
@@ -1810,6 +2246,14 @@
     }
 
     if (data.type === 'BULK_DONE') {
+      // Amazon showed an error page instead of the cancel form: the other
+      // cancel URLs are cheaper to try than a full retry of the same one.
+      const entry = state.inFlight.get(data.subId);
+      if (data.reason === 'amazon-error-page' && entry && entry.tryNextCancelUrl()) {
+        entry.since = Date.now();
+        armWatchdog(data.subId);
+        return;
+      }
       finalize(data.subId, data.status === 'success' ? 'success' : 'timeout', {
         reason: data.reason,
       });
@@ -1903,11 +2347,14 @@
 
     const done = state.completed.size;
     const fail = state.failed.size;
+    const failedIds = [...state.failed];
     state.queued.clear();
     clearQueued();
     log(
-      `Batch complete. Success: ${done} | Failed: ${fail} | Total: ${state.totalBatchSize}`,
-      fail > 0 ? '#ef6c00' : '#1565c0',
+      fail > 0
+        ? `Finished: ${done} cancelled, ${fail} not cancelled.`
+        : `Finished: all ${done} cancelled.`,
+      fail > 0 ? '#ef6c00' : '#2e7d32',
       true
     );
 
@@ -1917,7 +2364,30 @@
     document.querySelectorAll('.bc-btn').forEach((b) => (b.disabled = false));
     const btn = document.getElementById('bc_run');
     btn.style.opacity = '1';
-    btn.style.background = fail > 0 ? '#ef6c00' : '#28a745';
+
+    if (fail > 0) {
+      // Don't auto-refresh: that wiped the log, so nobody could see what had
+      // failed. Leave the failures selected so one click retries just those.
+      failedIds.forEach((id) => {
+        const cb = document.querySelector(`.bulk-cancel-checkbox[data-sub-id="${id}"]`);
+        if (cb) setCheckboxChecked(cb, true);
+        else state.queued.add(id);
+      });
+      saveQueued(state.queued);
+      const names = failedIds.slice(0, 5).map((id) => itemName(id, 40));
+      log(
+        `Not cancelled: ${names.join('; ')}${failedIds.length > 5 ? ` and ${failedIds.length - 5} more` : ''}`,
+        '#c62828'
+      );
+      updateProgress();
+      btn.style.background = '#ef6c00';
+      btn.textContent = `Retry ${fail} not cancelled`;
+      btn.onclick = onRunClick;
+      document.getElementById('bc_refresh').style.display = 'block';
+      return;
+    }
+
+    btn.style.background = '#28a745';
     btn.onclick = hardRefresh;
 
     let count = 6;
@@ -1942,11 +2412,34 @@
     subtree: true,
   });
 
-  // Restore persisted "completed" so previously-cancelled cards get faded
-  // instantly on a refresh (anti-zombie).
+  // Persisted "completed" ids fade their cards on a refresh (anti-zombie:
+  // Amazon can keep listing a just-cancelled item for a while). Only mention
+  // the ones actually still on the page - the rest are simply gone, and
+  // "Restored 17 cancelled items" next to a page that shows none of them only
+  // confused people. Tiles can render late, so count after a moment.
   if (state.completed.size > 0) {
-    log(`Restored ${state.completed.size} previously cancelled item(s) from cache.`, '#777');
+    setTimeout(() => {
+      const stillShown = [...state.completed].filter((id) =>
+        document.querySelector(`.bulk-cancel-checkbox[data-sub-id="${id}"]`)
+      ).length;
+      if (stillShown > 0) {
+        log(
+          `${stillShown} item(s) you cancelled recently are still listed by Amazon (faded). ` +
+            'Amazon can take a few minutes to remove them.',
+          '#777'
+        );
+      }
+    }, 2500);
   }
+
+  // Drop the cache-buster our own post-run refresh adds to the address bar.
+  try {
+    const here = new URL(window.location.href);
+    if (here.searchParams.has('_bc')) {
+      here.searchParams.delete('_bc');
+      history.replaceState(history.state, '', here.toString());
+    }
+  } catch (_e) {}
 
   // Power-user debug hook - silent unless someone opens DevTools.
   // Toggle `__bulkCancel.prefs.diagnostic = true` to enable verbose logs.

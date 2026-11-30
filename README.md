@@ -17,10 +17,28 @@ maintained in parallel and each is packaged for its own store.
 
 ## Features
 
-- Draggable panel injected on supported Subscribe & Save pages
+- Draggable panel injected on supported Subscribe & Save pages; it remembers where
+  you put it and can be minimised to its title bar (which still shows the count)
 - Per-item overlay checkboxes (with **Select all** / **Clear**)
-- **Queue all** - include subscriptions Amazon has not rendered yet (the hub page
-  only draws the first batch of tiles, the rest are paginated in)
+- **Cancel selected** asks once more ("Click again to cancel 12 subscriptions")
+  before anything is cancelled
+- **Queue N not loaded yet** - include subscriptions Amazon has not rendered yet (the hub
+  page only draws the first batch of tiles, the rest are paginated in). This and
+  **Load all items** only appear when there is something left to load.
+- The log names products ("Pepsi Max Cola ... - cancelled") instead of raw ids
+- Failures stay on screen: if anything was not cancelled the page does not
+  auto-refresh, the failed items stay ticked, and **Retry N not cancelled** runs just those
+- An Amazon error page instead of the cancel form fails within seconds (after trying
+  the alternate cancel page) instead of waiting out the timeout
+- Works on a single delivery's page too ("Arriving 21 December"). Those product tiles
+  carry no subscription id, so the extension reads your subscription list and matches
+  each product by name, delivery address and "N units every X". Anything it cannot
+  match with certainty (two different subscriptions that look identical) is left
+  without a checkbox rather than guessed, and the log says which.
+- Selected / cancelling / cancelled / not cancelled tiles get a rounded outline that
+  follows Amazon's card, plus a small status badge
+- On a page with no subscriptions at all the panel just says so and links to your
+  subscriptions
 - Parallel cancellations (1-8, default 3)
 - Live progress: `done / running / queued / failed` plus a bar
 - **Fast, evidence-based results.** A cancellation is confirmed by the strongest
@@ -35,7 +53,7 @@ maintained in parallel and each is packaged for its own store.
   reports no progress for that long; it is not a total time limit)
 - Cancelled items stay faded across the post-run refresh (24 h cache, scoped to the Amazon site you're on)
   - a faded card is still selectable: tick it to re-arm it, which clears it from that cache
-- Auto-refreshes at the end (with a click-to-skip countdown)
+- Auto-refreshes at the end when everything was cancelled (with a click-to-skip countdown)
 - Settings (parallel / stuck-after / retries / verify) are remembered per browser
 - Toolbar icon opens your Amazon Subscribe & Save page (region follows the active tab when possible)
 
@@ -56,7 +74,7 @@ Both Subscribe & Save layouts are supported:
 
 ## Install the latest code (unpacked, for testing)
 
-The store build lags this repository, so to try the current version:
+This repository is 26.1.0 (the store build lags it), so to try the current version:
 
 ### Google Chrome
 
@@ -77,22 +95,24 @@ The unpacked extension stays installed until you remove it. Pin the toolbar icon
 ## How to use
 
 1. Open your Amazon Subscribe & Save page (`amazon.co.uk/auto-deliveries`, etc.), or click the extension icon to open it
-2. Click **Load all items** to expand pagination (optional)
+2. Click **Load all items** to expand pagination (optional; only shown when there is more to load)
 3. Tick the items you want to cancel - or click **Select all**
-   - For subscriptions that are not on screen yet, click **+ Queue all (incl. not loaded)**.
-     Those ids are listed in the status box and counted as `Selected (+n queued)`;
-     they are sent through the normal cancel flow once you run the batch.
+   - For subscriptions that are not on screen yet, click **+ Queue N not loaded yet**.
+     They are counted as `Selected (+n queued)` and sent through the normal cancel
+     flow once you run the batch.
 4. (Optional) Open **Settings** in the panel and adjust **Parallel** / **Stuck after** / **Retries** / **Verify**
-5. Click **Cancel selected**
+5. Click **Cancel selected**, then click it again to confirm
 6. Watch the run: the bar fills as items settle, the striped bar means work is in
    flight, and the line under it names what each hidden page is doing
-   (`opening cancel page  clicking confirm  cancelled`). Click **Stop** at any time to abort.
-7. When the run finishes the page auto-refreshes after 6 seconds (or you can click the green button to refresh immediately).
+   (`opening cancel page -> clicking confirm -> cancelled`). Click **Stop** at any time to abort.
+7. If everything was cancelled, the page auto-refreshes after 6 seconds (click the green
+   button to refresh immediately). If anything failed, the page stays put, the log says
+   which items and why, and **Retry N not cancelled** tries just those again.
 
 ## Notes & limitations
 
 - The extension is **user-triggered**. It does nothing until you click **Cancel selected**.
-- **+ Queue all (incl. not loaded)** only adds ids Amazon has already published on the
+- **+ Queue N not loaded yet** only adds ids Amazon has already published on the
   page; it never guesses. The list is remembered for one hour (per Amazon site) so it
   survives a pagination re-render, then expires.
 - **Stuck after** is a quiet window, not a total limit: an item is only abandoned if it
